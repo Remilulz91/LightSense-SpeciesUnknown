@@ -86,7 +86,8 @@ Available actions in `mods\LightSense\Scripts\config.lua` (`reactions`, per mons
 Other settings: `litSeconds` (1 s in the beam before reacting), `cooldownSeconds` (8 s between
 two reactions of the same monster), `litGraceSeconds`, `lineOfSight`, `coneScale`, `rangeScale`,
 `closeRange` / `closeConeAngle` / `closeIgnoreWalls` (melee range), `overrideRetries`,
-`remoteLampFromBeam` / `remoteMinIntensity` / `remoteAimFromView` (friends' lamps), `ignoreBodies`, `noiseExtraRange`...
+`remoteLampFromBeam` / `remoteMinIntensity` / `remoteAimFromView` (friends' lamps), `ignoreBodies`,
+`scanSeconds` / `debugLogs` (performance), `noiseExtraRange`...
 
 ## How it works
 
@@ -128,6 +129,13 @@ LightSense-SpeciesUnknown/
 
 ## Changelog
 
+- **1.0.5** — performance (a Nexus player reported 1%-low FPS stutter with AlliedDefense and
+  LightSense). Full scans of the game's objects (`FindAllOf`) now happen at most every 5 s
+  (`scanSeconds`), never two in the same tick, never in the main menu, and the monster scan only
+  while a lamp is on; between scans, known players and monsters are found again by their path
+  (direct lookup). Measured in a mission: 0.1 to 1.1 ms of game-thread time per second, longest
+  tick 1 ms (twice 5-7 ms), no tick above 8 ms. `debugLogs` option: `PERF` line every 30 s and
+  `SLOW` lines. Note: missions are streamed inside `LobbyMap`, so only the main menu is skipped.
 - **1.0.4** — dead players' bodies are ignored (`ignoreBodies`): a body kept `FlashLightOn` true
   without a controller, kept shining, then logged a "no SpotLight" warning every minute.
   1.0.3 multiplayer log (verbose in every game): 25 of 60 reactions came from friends' lamps; the

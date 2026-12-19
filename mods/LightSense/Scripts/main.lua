@@ -1,4 +1,4 @@
--- LightSense v1.0.4 - Species: Unknown (UE4SS Lua)
+-- LightSense v1.0.5 - Species: Unknown (UE4SS Lua)
 -- Author: Remilulz_91
 --
 -- Monsters react to the players' flashlights.
@@ -23,7 +23,7 @@
 -- Lessons from AlliedDefense: UObjects are never kept across ticks, loop >= 500 ms,
 -- no hooks at all (only reads + a few calls on the game thread).
 
-local VERSION = "1.0.4"
+local VERSION = "1.0.5"
 local MOD = "LightSense"
 
 ---------------------------------------------------------------------------
@@ -65,6 +65,9 @@ default("remoteAimFromView", true)
 default("ignoreBodies", true)
 default("remoteMinIntensity", 1)
 default("lampIntensityProp", "FlashLightIntensity")
+default("scanSeconds", 5)
+default("debugLogs", false)
+default("slowTickMs", 8)
 if cfg.tickMs < 500 then cfg.tickMs = 500 end
 
 ---------------------------------------------------------------------------
@@ -178,6 +181,95 @@ local state = {
 local function now() return state.tick * cfg.tickMs / 1000 end
 
 ---------------------------------------------------------------------------
+-- v1.0.5 performance (same method as AlliedDefense 1.4.4)
+-- A Nexus player reported 1%-low FPS stutter with LightSense. Up to 1.0.4 the mod called
+-- FindAllOf twice every 0.5 s on the game thread (players always, monsters whenever a lamp
+-- was on). FindAllOf walks every object of the game: AlliedDefense measured ~13 ms for such
+-- a lookup. Now:
+--   - full scans (FindAllOf) only every scanSeconds, never two in the same tick, and only
+--     outside the main menu (missions are streamed inside LobbyMap: no map load between
+--     the lobby and a mission, so the lobby cannot be skipped);
+--   - between scans, the known players and monsters are found again by their path
+--     (StaticFindObject, a direct lookup) - UObjects are still never kept across ticks;
+--   - monster paths are computed once per scan instead of once per tick;
+--   - debugLogs: "PERF" line every 30 s (time per part) and "SLOW" line for long ticks.
+---------------------------------------------------------------------------
+local perf = { parts = {}, lastLog = os.clock() }
+local function perfAdd(name, t0)
+    local dt = (os.clock() - t0) * 1000
+    local p = perf.parts[name]
+    if not p then p = { n = 0, total = 0, max = 0 } perf.parts[name] = p end
+    p.n, p.total = p.n + 1, p.total + dt
+    if dt > p.max then p.max = dt end
+    return dt
+end
+
+local function flushPerf()
+    if not cfg.debugLogs then perf.parts = {} return end
+    if (os.clock() - perf.lastLog) < 30 then return end
+    perf.lastLog = os.clock()
+    local names = {}
+    for k in pairs(perf.parts) do names[#names + 1] = k end
+    table.sort(names)
+    -- the clock ticks in 1 ms steps on Windows: a single fast call reads 0, totals still add up
+    local out, grand = {}, 0
+    for _, k in ipairs(names) do
+        local q = perf.parts[k]
+        if k == "tick" then grand = q.total end
+        out[#out + 1] = string.format("%s n=%d tot=%.0f max=%.0f", k, q.n, q.total, q.max)
+    end
+    log("PERF 30s: total %.0f ms (%.1f ms/s), Lua %.0f KB | %s", grand, grand / 30,
+        collectgarbage("count"), table.concat(out, "  "))
+    perf.parts = {}
+end
+
+-- Cached lists: { path = full path, name = short name } only (plain Lua values)
+local cache = { players = {}, monsters = {}, pT = -1e9, mT = -1e9, inMission = true, mapHook = false }
+
+local function scanClass(cname, part)
+    local t0 = os.clock()
+    local out = {}
+    for _, a in ipairs(findAll(cname)) do
+        out[#out + 1] = { path = fullPath(a), name = shortName(a) }
+    end
+    perfAdd(part, t0)
+    return out
+end
+
+-- Live objects of a cached list; entries that no longer exist are dropped from the cache
+local function resolve(list)
+    local t0 = os.clock()
+    local objs, keep = {}, {}
+    for _, e in ipairs(list) do
+        local o = safe(function() return StaticFindObject(e.path) end)
+        if valid(o) then
+            objs[#objs + 1] = { obj = o, path = e.path, name = e.name }
+            keep[#keep + 1] = e
+        end
+    end
+    perfAdd("resolve", t0)
+    return objs, keep
+end
+
+local function resetMissionState()
+    cache.players, cache.monsters, cache.pT, cache.mT = {}, {}, -1e9, -1e9
+    state.lit, state.inBeam, state.missed, state.blockLogged = {}, {}, {}, {}
+    state.nearState, state.pending, state.names, state.lastReact = {}, {}, {}, {}
+end
+
+-- No monsters in the main menu: no scans there. The lobby is NOT skipped: missions are
+-- streamed inside LobbyMap (1.0.5 test log: no map load between the lobby and the missions,
+-- the mod stayed idle for the whole session when LobbyMap was skipped).
+cache.mapHook = pcall(RegisterLoadMapPostHook, function(engine, world)
+    local name = ""
+    pcall(function() name = world:get():GetFName():ToString() end)
+    local quiet = name:find("MainMenu", 1, true) ~= nil
+    cache.inMission = not quiet
+    resetMissionState()
+    if cfg.debugLogs then log("Map loaded: %s%s", name ~= "" and name or "?", quiet and " (no scan)" or "") end
+end)
+
+---------------------------------------------------------------------------
 -- Players and their beams
 ---------------------------------------------------------------------------
 -- Is this player's lamp on? -> on, source
@@ -230,19 +322,23 @@ local function isBody(p)
     return cfg.ignoreBodies and not valid(readProp(p, "Controller"))
 end
 
+-- v1.0.5: from the cached list (full scan every scanSeconds only)
 local function players()
+    local objs, keep = resolve(cache.players)
+    cache.players = keep
     local out = {}
-    for _, p in ipairs(findAll(cfg.playerBaseClass)) do
-        if not isBody(p) then out[#out + 1] = p end
+    for _, e in ipairs(objs) do
+        if not isBody(e.obj) then out[#out + 1] = e end
     end
     return out
 end
 
 local function playersLine()
     local parts = {}
-    for _, p in ipairs(players()) do
+    for _, e in ipairs(players()) do
+        local p = e.obj
         local c = readProp(p, cfg.flashlightComponent)
-        parts[#parts + 1] = string.format("%s[local=%s %s=%s %s=%s beam=%s/%s]", shortName(p),
+        parts[#parts + 1] = string.format("%s[local=%s %s=%s %s=%s beam=%s/%s]", e.name,
             tostring(safe(function() return p:IsLocallyControlled() end)),
             cfg.flashlightOnProp, tostring(readProp(p, cfg.flashlightOnProp)),
             cfg.lampIntensityProp, fmtN(readProp(p, cfg.lampIntensityProp)),
@@ -264,10 +360,11 @@ end
 
 local function litBeams()
     local beams = {}
-    for _, p in ipairs(players()) do
+    for _, e in ipairs(players()) do
+        local p = e.obj
         local on, source = lampState(p)
         if state.verbose then
-            local pn = shortName(p)
+            local pn = e.name
             if state.lampState[pn] ~= on then
                 state.lampState[pn] = on
                 log("LAMP   %s %s (%s, %s)", pn, on and "ON" or "OFF", source,
@@ -291,7 +388,7 @@ local function litBeams()
                 if type(range) ~= "number" then range = cfg.defaultRange end
                 if lx and fx then
                     beams[#beams + 1] = {
-                        pawn = p, name = shortName(p),
+                        pawn = p, name = e.name, path = e.path,
                         lx = lx, ly = ly, lz = lz, fx = fx, fy = fy, fz = fz,
                         cosMax = math.cos(math.rad(math.min(89, outer * cfg.coneScale))),
                         cosClose = math.cos(math.rad(math.min(89, cfg.closeConeAngle))),
@@ -301,7 +398,7 @@ local function litBeams()
             else
                 -- v1.0.1: per player, at most once a minute (seen once in a 5 h multiplayer game:
                 -- probably a character spawning / dying / joining)
-                local pn = shortName(p)
+                local pn = e.name
                 local last = state.noBeamWarn[pn]
                 if not last or now() - last >= 60 then
                     state.noBeamWarn[pn] = now()
@@ -393,7 +490,7 @@ local function react(m, cn, b, d, key)
             if fn(m, b, d) and a ~= "ignore" then
                 if key and (a == "flee" or a == "attack") then
                     state.pending[key] = { id = (a == "flee") and cfg.behaviorIds.escape or cfg.behaviorIds.combat, label = a, ticks = 2,
-                                           player = fullPath(b.pawn), retries = cfg.overrideRetries }
+                                           player = b.path, retries = cfg.overrideRetries }
                 end
                 done[#done + 1] = a
                 state.stats[a] = (state.stats[a] or 0) + 1
@@ -417,13 +514,28 @@ end
 ---------------------------------------------------------------------------
 local function tick()
     state.tick = state.tick + 1
-    if not state.enabled then return end
+    if not state.enabled or not cache.inMission then return end
+
+    -- v1.0.5: at most one full scan per tick, every scanSeconds
+    local scanned = false
+    if now() - cache.pT >= cfg.scanSeconds then
+        cache.players = scanClass(cfg.playerBaseClass, "scanPlayers")
+        cache.pT, scanned = now(), true
+    end
 
     local beams = litBeams()
     local seen = {}
     if #beams > 0 then
+        -- monsters are only scanned while a lamp is on (first scan as soon as one lights up)
+        if not scanned and now() - cache.mT >= cfg.scanSeconds then
+            cache.monsters = scanClass(cfg.monsterBaseClass, "scanMonsters")
+            cache.mT = now()
+        end
+        local mobjs, mkeep = resolve(cache.monsters)
+        cache.monsters = mkeep
         local dt = cfg.tickMs / 1000
-        for _, m in ipairs(findAll(cfg.monsterBaseClass)) do
+        for _, me in ipairs(mobjs) do
+            local m = me.obj
             if readProp(m, "IsDead") ~= true then
                 if safe(function() return m:HasAuthority() end) == false then
                     -- replicated copy (client side, or a drone proxy): driven by the host
@@ -434,7 +546,7 @@ local function tick()
                 else
                     local mx, my, mz = actorLoc(m)
                     if mx then
-                        local key = fullPath(m)
+                        local key = me.path
                         -- closest beam that reaches the monster
                         local best, bestD, nearB, nearD, nearA
                         for _, b in ipairs(beams) do
@@ -444,7 +556,7 @@ local function tick()
                         end
                         local status = "out"
                         if best then
-                            state.names[key] = shortName(m)
+                            state.names[key] = me.name
                             local ctrl = readProp(m, "Controller")
                             local close = bestD <= cfg.closeRange and cfg.closeIgnoreWalls
                             if close or canSee(ctrl, best.pawn) then
@@ -538,8 +650,12 @@ LoopAsync(cfg.tickMs, function()
     if not busy then
         busy = true
         ExecuteInGameThread(function()
+            local t0 = os.clock()
             local ok, err = pcall(tick)
             if not ok then logErr("tick", err) end
+            local dt = perfAdd("tick", t0)
+            if cfg.debugLogs and dt > cfg.slowTickMs then log("SLOW   tick %.0f ms", dt) end
+            flushPerf()
             busy = false
         end)
     end
@@ -583,3 +699,5 @@ local parts = {}
 for cn, list in pairs(cfg.reactions) do parts[#parts + 1] = cn .. "=" .. table.concat(list, "+") end
 table.sort(parts)
 log("Reactions: %s", table.concat(parts, " | "))
+if cfg.debugLogs then log("debugLogs ON: PERF every 30 s, SLOW above %d ms. Map-load callback %s",
+    cfg.slowTickMs, cache.mapHook and "in" or "not available (scans everywhere)") end

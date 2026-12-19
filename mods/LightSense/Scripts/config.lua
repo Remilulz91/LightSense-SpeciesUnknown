@@ -63,6 +63,11 @@ return {
     defaultRange        = 2200,
 
     tickMs = 500,               -- detection loop (do not go below 500: faster loops crashed AlliedDefense)
+    -- v1.0.5 performance: the lists of players and monsters are rebuilt (full scan of the
+    -- game's objects, costly) only every scanSeconds, and never in the main menu
+    scanSeconds = 5,
+    debugLogs = false,          -- true: "PERF" line every 30 s (time per part) + "SLOW" lines
+    slowTickMs = 8,             -- SLOW line above this tick duration (with debugLogs)
 
     -- Keys (Alt+ so they do not clash with AlliedDefense's Ctrl+F9/F10/F11)
     modifier  = "ALT",
