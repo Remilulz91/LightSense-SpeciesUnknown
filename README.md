@@ -129,6 +129,12 @@ LightSense-SpeciesUnknown/
 
 ## Changelog
 
+- **1.0.6** — stability: the main loop no longer uses `LoopAsync`, whose callback runs on another
+  thread with the same Lua memory as the game-thread callbacks (a crash in UE4SS.dll when both
+  run at the same moment, proven by a crash dump in another mod). The loop now reschedules itself
+  on the game thread with `ExecuteInGameThreadWithDelay` (same 0.5 s interval), even after an
+  error and never twice at a time. Older UE4SS builds without it keep the old timer. The log
+  says which one is used (`TIMERS: game thread`).
 - **1.0.5** — performance (a Nexus player reported 1%-low FPS stutter with AlliedDefense and
   LightSense). Full scans of the game's objects (`FindAllOf`) now happen at most every 5 s
   (`scanSeconds`), never two in the same tick, never in the main menu, and the monster scan only

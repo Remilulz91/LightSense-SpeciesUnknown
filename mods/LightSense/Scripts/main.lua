@@ -1,4 +1,4 @@
--- LightSense v1.0.5 - Species: Unknown (UE4SS Lua)
+-- LightSense v1.0.6 - Species: Unknown (UE4SS Lua)
 -- Author: Remilulz_91
 --
 -- Monsters react to the players' flashlights.
@@ -23,7 +23,7 @@
 -- Lessons from AlliedDefense: UObjects are never kept across ticks, loop >= 500 ms,
 -- no hooks at all (only reads + a few calls on the game thread).
 
-local VERSION = "1.0.5"
+local VERSION = "1.0.6"
 local MOD = "LightSense"
 
 ---------------------------------------------------------------------------
@@ -645,22 +645,78 @@ local function tick()
     end
 end
 
-local busy = false
-LoopAsync(cfg.tickMs, function()
-    if not busy then
-        busy = true
-        ExecuteInGameThread(function()
-            local t0 = os.clock()
-            local ok, err = pcall(tick)
-            if not ok then logErr("tick", err) end
-            local dt = perfAdd("tick", t0)
-            if cfg.debugLogs and dt > cfg.slowTickMs then log("SLOW   tick %.0f ms", dt) end
-            flushPerf()
-            busy = false
-        end)
+---------------------------------------------------------------------------
+-- Main loop timer, on the game's own thread only
+---------------------------------------------------------------------------
+-- v1.0.6: LoopAsync runs its callback on another thread, with the same Lua memory as the
+-- game-thread callbacks (keys). When both run at the same moment the game can crash in
+-- UE4SS.dll (seen with MysteryContract v0.4.0, proven by a crash dump). Wrapping the work in
+-- ExecuteInGameThread is not enough: the outer callback still runs on the other thread.
+-- The loop now reschedules itself with ExecuteInGameThreadWithDelay (game thread), even after
+-- an error, and never twice at a time. Older UE4SS without it: the old LoopAsync is kept.
+local hasTimers = type(ExecuteInGameThreadWithDelay) == "function"
+
+local function runTick()
+    local t0 = os.clock()
+    local ok, err = pcall(tick)
+    if not ok then logErr("tick", err) end
+    local dt = perfAdd("tick", t0)
+    if cfg.debugLogs and dt > cfg.slowTickMs then log("SLOW   tick %.0f ms", dt) end
+    flushPerf()
+end
+
+-- Fallback (older UE4SS): the pre-1.0.6 timer
+local fallbackStarted = false
+local function startFallbackLoop()
+    if fallbackStarted then return end
+    fallbackStarted = true
+    local busy = false
+    LoopAsync(cfg.tickMs, function()
+        if not busy then
+            busy = true
+            ExecuteInGameThread(function()
+                local ok, err = pcall(runTick)
+                if not ok then logErr("tick", err) end
+                busy = false
+            end)
+        end
+        return false
+    end)
+end
+
+local scheduled = false   -- a game-thread timer is already waiting
+local loop
+local function schedule()
+    if scheduled then return true end
+    scheduled = true
+    local ok, err = pcall(ExecuteInGameThreadWithDelay, cfg.tickMs, loop)
+    if not ok then
+        scheduled = false
+        logErr("timer", err)
+        return false
     end
-    return false
-end)
+    return true
+end
+
+loop = function()
+    scheduled = false
+    local ok, err = pcall(runTick)
+    if not ok then logErr("loop", err) end
+    -- always reschedule, even after an error
+    if not schedule() then
+        log("TIMERS: game thread timer failed, falling back to LoopAsync")
+        startFallbackLoop()
+    end
+end
+
+local function startLoop()
+    if hasTimers and schedule() then
+        log("TIMERS: game thread")
+    else
+        log("TIMERS: ExecuteInGameThreadWithDelay not available in this UE4SS version, LoopAsync fallback")
+        startFallbackLoop()
+    end
+end
 
 ---------------------------------------------------------------------------
 -- Keys
@@ -701,3 +757,4 @@ table.sort(parts)
 log("Reactions: %s", table.concat(parts, " | "))
 if cfg.debugLogs then log("debugLogs ON: PERF every 30 s, SLOW above %d ms. Map-load callback %s",
     cfg.slowTickMs, cache.mapHook and "in" or "not available (scans everywhere)") end
+startLoop()
